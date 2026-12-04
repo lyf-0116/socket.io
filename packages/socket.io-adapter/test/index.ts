@@ -1,4 +1,5 @@
 import { Adapter, SessionAwareAdapter } from "../lib";
+import { decodeOffsetMarker } from "../lib/offset-marker";
 import expect = require("expect.js");
 
 describe("socket.io-adapter", () => {
@@ -524,7 +525,7 @@ describe("socket.io-adapter", () => {
       expect(session).to.be(null);
     });
 
-    it("should fail to restore a known session with an unknown offset", async () => {
+    it("should restore a known session without missed packets for an unknown offset", async () => {
       const adapter = new SessionAwareAdapter({
         server: {
           encoder: {
@@ -547,9 +548,146 @@ describe("socket.io-adapter", () => {
         rooms: ["r1", "r2"],
       });
 
-      const session = await adapter.restoreSession("abc", "def");
+      const session = await adapter.restoreSession(
+        "def",
+        "the-last-business-string",
+      );
 
-      expect(session).to.be(null);
+      expect(session).to.not.be(null);
+      expect(session.sid).to.eql("abc");
+      expect(session.pid).to.eql("def");
+      expect(session.rooms).to.eql(["r1", "r2"]);
+      expect(session.data).to.eql("ghi");
+      expect(session.missedPackets).to.eql([]);
+    });
+
+    it("should keep session state when the reported offset is a regular string", async () => {
+      const adapter = new SessionAwareAdapter({
+        server: {
+          encoder: {
+            encode(packet) {
+              return packet;
+            },
+          },
+          opts: {
+            connectionStateRecovery: {
+              maxDisconnectionDuration: 5000,
+            },
+          },
+        },
+      });
+
+      adapter.persistSession({
+        sid: "abc",
+        pid: "def",
+        data: { foo: "bar" },
+        rooms: ["r1"],
+      });
+
+      const session = await adapter.restoreSession("def", "connected");
+
+      expect(session).to.not.be(null);
+      expect(session.sid).to.eql("abc");
+      expect(session.pid).to.eql("def");
+      expect(session.rooms).to.eql(["r1"]);
+      expect(session.data).to.eql({ foo: "bar" });
+      expect(session.missedPackets).to.eql([]);
+    });
+
+    it("should resolve marker offsets and not treat unmarked event arguments as offsets", async () => {
+      const adapter = new SessionAwareAdapter({
+        server: {
+          encoder: {
+            encode(packet) {
+              return packet;
+            },
+          },
+          opts: {
+            connectionStateRecovery: {
+              maxDisconnectionDuration: 5000,
+            },
+          },
+        },
+      });
+
+      adapter.persistSession({
+        sid: "abc",
+        pid: "def",
+        data: "ghi",
+        rooms: ["r1"],
+      });
+
+      const primeData = ["status", "initial"];
+
+      adapter.broadcast(
+        {
+          nsp: "/",
+          type: 2,
+          data: primeData,
+        },
+        {
+          rooms: new Set(),
+          except: new Set(),
+        },
+      );
+
+      const markerOffset = primeData[primeData.length - 1];
+      expect(decodeOffsetMarker(markerOffset)).to.not.be(undefined);
+
+      const volatileData = ["status", "connected"];
+
+      adapter.broadcast(
+        {
+          nsp: "/",
+          type: 2,
+          data: volatileData,
+        },
+        {
+          rooms: new Set(),
+          except: new Set(),
+          flags: {
+            volatile: true,
+          },
+        },
+      );
+
+      adapter.broadcast(
+        {
+          nsp: "/",
+          type: 2,
+          data: ["ack-event", "ack-value"],
+          id: 0,
+        },
+        {
+          rooms: new Set(),
+          except: new Set(),
+        },
+      );
+
+      const bogusOffsetSession = await adapter.restoreSession(
+        "def",
+        volatileData[1],
+      );
+      expect(bogusOffsetSession).to.not.be(null);
+      expect(bogusOffsetSession.missedPackets).to.eql([]);
+
+      adapter.broadcast(
+        {
+          nsp: "/",
+          type: 2,
+          data: ["offline"],
+        },
+        {
+          rooms: new Set(["r1"]),
+          except: new Set(),
+        },
+      );
+
+      const session = await adapter.restoreSession("def", markerOffset);
+
+      expect(session).to.not.be(null);
+      expect(session.missedPackets.length).to.eql(1);
+      expect(session.missedPackets[0][0]).to.eql("offline");
     });
   });
 });

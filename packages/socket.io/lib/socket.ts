@@ -675,6 +675,7 @@ export class Socket<
     this.leaveAll();
     this.nsp._remove(this);
     this.join = noop;
+    this.acks.clear();
   }
 
   /**

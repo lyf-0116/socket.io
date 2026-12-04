@@ -1,6 +1,12 @@
 import { Server, Socket } from "..";
 import expect from "expect.js";
-import { waitFor, eioHandshake, eioPush, eioPoll } from "./support/util";
+import {
+  waitFor,
+  eioHandshake,
+  eioPush,
+  eioPoll,
+  createClient,
+} from "./support/util";
 import { createServer, Server as HttpServer } from "http";
 import { Adapter } from "socket.io-adapter";
 
@@ -110,6 +116,67 @@ describe("connection state recovery", () => {
     expect(socket.data.foo).to.eql("bar");
 
     await eioPoll(httpServer, newSid); // drain buffer
+    io.close();
+  });
+
+  it("should recover rooms and data when the reported offset is a business string", async () => {
+    const httpServer = createServer().listen(0);
+    const io = new Server(httpServer, {
+      connectionStateRecovery: {},
+    });
+
+    let serverSocket: Socket | undefined;
+    io.once("connection", (socket) => {
+      socket.join("room1");
+      socket.data.foo = "bar";
+      serverSocket = socket;
+    });
+
+    const sid = await eioHandshake(httpServer);
+    await eioPush(httpServer, sid, "40");
+
+    const handshakeBody = await eioPoll(httpServer, sid);
+    const handshake = JSON.parse(handshakeBody.substring(2));
+
+    io.emit("prime");
+
+    const primeMessage = await eioPoll(httpServer, sid);
+    const primePacket = JSON.parse(primeMessage.substring(2));
+
+    expect(primePacket[0]).to.eql("prime");
+    expect(primePacket[1]).to.match(/^socket\.io-offset:.+$/);
+
+    const volatileMessagePromise = eioPoll(httpServer, sid);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    io.volatile.emit("status", "connected");
+    const volatileMessage = await volatileMessagePromise;
+    expect(volatileMessage.startsWith('42["status","connected"]')).to.be(true);
+
+    const serverDisconnected = waitFor(serverSocket as Socket, "disconnect");
+    await eioPush(httpServer, sid, "1");
+    await serverDisconnected;
+
+    const newSid = await eioHandshake(httpServer);
+    const [recoveredSocket] = await Promise.all([
+      waitFor<Socket>(io, "connection"),
+      eioPush(
+        httpServer,
+        newSid,
+        `40{"pid":"${handshake.pid}","offset":"connected"}`,
+      ),
+    ]);
+
+    expect(recoveredSocket.id).to.eql(handshake.sid);
+    expect(recoveredSocket.recovered).to.eql(true);
+    expect(recoveredSocket.rooms.has(recoveredSocket.id)).to.eql(true);
+    expect(recoveredSocket.rooms.has("room1")).to.eql(true);
+    expect(recoveredSocket.data.foo).to.eql("bar");
+
+    const recoveryPayload = await eioPoll(httpServer, newSid);
+    expect(recoveryPayload).to.eql(
+      `40{"sid":"${handshake.sid}","pid":"${handshake.pid}"}`,
+    );
+
     io.close();
   });
 
@@ -242,6 +309,90 @@ describe("connection state recovery", () => {
     await eioPoll(httpServer, sid);
     await eioPush(httpServer, sid, "1");
 
+    io.close();
+  });
+
+  it("should keep the last valid marker offset after unmarked volatile and ack events", async () => {
+    const httpServer = createServer().listen(0);
+    const io = new Server(httpServer, {
+      connectionStateRecovery: {},
+    });
+    const client = createClient(io, "/", {
+      transports: ["websocket"],
+      reconnectionDelay: 10,
+    });
+    const received: string[] = [];
+    let serverSocket: Socket | undefined;
+
+    io.on("connection", (socket) => {
+      serverSocket = socket;
+      socket.join("room1");
+      socket.data.foo = "bar";
+
+      socket.on("scenario", async () => {
+        socket.emit("prime", "prime-value");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        socket.volatile.emit("volatile-last", "business-string");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        socket.emit("ack-last", "ack-value", () => {});
+      });
+    });
+
+    const volatileReceived = waitFor(client, "volatile-last");
+    const ackReceived = waitFor(client, "ack-last");
+    const offlineReceived = waitFor(client, "offline");
+
+    client.on("prime", (value: string, ...extra: unknown[]) => {
+      received.push(`prime:${value}`);
+      expect(extra).to.eql([]);
+    });
+    client.on("volatile-last", (value: string) => {
+      received.push(`volatile:${value}`);
+    });
+    client.on("offline", (value: string) => {
+      received.push(`offline:${value}`);
+    });
+
+    await waitFor(client, "connect");
+    client.emit("scenario");
+    await Promise.all([volatileReceived, ackReceived]);
+
+    const previousId = client.id;
+    const previousOffset = (client as unknown as { _lastOffset?: string })
+      ._lastOffset;
+
+    expect(previousOffset).to.be.a("string");
+    expect(previousOffset).to.match(/^[0-9A-Za-z_-]+(?:\.\d+)?$/);
+    expect(previousOffset).to.not.eql("business-string");
+    expect(previousOffset).to.not.eql("ack-value");
+
+    const serverDisconnected = waitFor(serverSocket as Socket, "disconnect");
+    client.io.engine.close();
+    await serverDisconnected;
+    expect(
+      (serverSocket as unknown as { acks: Map<number, unknown> }).acks.size,
+    ).to.eql(0);
+
+    const recoveredSocket = waitFor<Socket>(io, "connection");
+    io.to("room1").emit("offline", "after-drop");
+
+    await waitFor(client, "connect");
+    const recovered = await recoveredSocket;
+    await offlineReceived;
+
+    expect(client.recovered).to.eql(true);
+    expect(client.id).to.eql(previousId);
+    expect(recovered.id).to.eql(previousId);
+    expect(recovered.recovered).to.eql(true);
+    expect(recovered.rooms.has("room1")).to.eql(true);
+    expect(recovered.data.foo).to.eql("bar");
+    expect(received).to.eql([
+      "prime:prime-value",
+      "volatile:business-string",
+      "offline:after-drop",
+    ]);
+
+    client.disconnect();
     io.close();
   });
 });

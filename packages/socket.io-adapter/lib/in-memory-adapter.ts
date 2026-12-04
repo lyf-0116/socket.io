@@ -1,6 +1,7 @@
 import { EventEmitter } from "events";
 import { yeast } from "./contrib/yeast";
 import * as WebSocket from "ws";
+import { decodeOffsetMarker, encodeOffsetMarker } from "./offset-marker";
 
 // @ts-expect-error
 const canPreComputeFrame = typeof WebSocket?.Sender?.frame === "function";
@@ -458,10 +459,17 @@ export class SessionAwareAdapter extends Adapter {
       this.sessions.delete(pid);
       return null;
     }
-    const index = this.packets.findIndex((packet) => packet.id === offset);
+    const normalizedOffset = decodeOffsetMarker(offset) ?? offset;
+    const index = this.packets.findIndex(
+      (packet) => packet.id === normalizedOffset,
+    );
     if (index === -1) {
-      // the offset may be too old
-      return null;
+      // The offset may be unknown or too old. Restore the session state without replaying
+      // packets instead of discarding the rooms and data.
+      return Promise.resolve({
+        ...session,
+        missedPackets: [],
+      });
     }
     const missedPackets = [];
     for (let i = index + 1; i < this.packets.length; i++) {
@@ -484,9 +492,9 @@ export class SessionAwareAdapter extends Adapter {
     const notVolatile = opts.flags?.volatile === undefined;
     if (isEventPacket && withoutAcknowledgement && notVolatile) {
       const id = yeast();
-      // the offset is stored at the end of the data array, so the client knows the ID of the last packet it has
-      // processed (and the format is backward-compatible)
-      packet.data.push(id);
+      // The marker makes the offset distinguishable from a regular string argument. The client
+      // extracts the underlying ID before emitting the event to its listeners.
+      packet.data.push(encodeOffsetMarker(id));
       this.packets.push({
         id,
         opts,

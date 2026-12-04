@@ -1,6 +1,7 @@
 import { Packet, PacketType } from "socket.io-parser";
 import { on } from "./on.js";
 import { Manager } from "./manager.js";
+import { parseOffsetMarker } from "./offset-marker.js";
 import {
   DefaultEventsMap,
   EventNames,
@@ -180,7 +181,8 @@ export class Socket<
    *
    * @private
    */
-  private _lastOffset: string;
+  private _lastOffset?: string;
+  private _offsetMarkerReceived = false;
 
   /**
    * Whether the socket is currently connected to the server.
@@ -756,6 +758,12 @@ export class Socket<
     const args: Array<any> = packet.data || [];
     debug("emitting event %j", args);
 
+    const markedOffset = parseOffsetMarker(args);
+    if (markedOffset !== undefined) {
+      this._lastOffset = markedOffset;
+      this._offsetMarkerReceived = true;
+    }
+
     if (null != packet.id) {
       debug("attaching ack callback to event");
       args.push(this.ack(packet.id));
@@ -778,9 +786,11 @@ export class Socket<
     super.emit.apply(this, args);
     if (
       this._pid &&
+      !this._offsetMarkerReceived &&
       args.length > 1 &&
       typeof args[args.length - 1] === "string"
     ) {
+      // Compatibility with adapters that append a bare offset string. New adapters use a marker.
       this._lastOffset = args[args.length - 1];
     }
   }
