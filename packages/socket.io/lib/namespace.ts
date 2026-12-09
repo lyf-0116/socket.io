@@ -16,6 +16,7 @@ import {
   EventNamesWithoutAck,
 } from "./typed-events";
 import type { Client } from "./client";
+import type { ParentNamespace } from "./parent-namespace";
 import debugModule from "debug";
 import type { Adapter, Room, SocketId } from "socket.io-adapter";
 import { BroadcastOperator } from "./broadcast-operator";
@@ -150,6 +151,15 @@ export class Namespace<
     SocketId,
     Socket<ListenEvents, EmitEvents, ServerSideEvents, SocketData>
   > = new Map();
+
+  /**
+   * Parent namespaces that route connections to this concrete namespace.
+   *
+   * @private
+   */
+  readonly _parentNamespaces: Set<
+    ParentNamespace<ListenEvents, EmitEvents, ServerSideEvents, SocketData>
+  > = new Set();
 
   public adapter: Adapter;
 
@@ -435,6 +445,15 @@ export class Namespace<
     socket: Socket<ListenEvents, EmitEvents, ServerSideEvents, SocketData>,
   ): void {
     this.sockets.delete(socket.id) || this._preConnectSockets.delete(socket.id);
+  }
+
+  /**
+   * Whether the namespace has neither connected sockets nor pending handshakes.
+   *
+   * @private
+   */
+  _isEmpty(): boolean {
+    return this.sockets.size === 0 && this._preConnectSockets.size === 0;
   }
 
   /**

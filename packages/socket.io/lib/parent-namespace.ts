@@ -1,4 +1,6 @@
 import { Namespace } from "./namespace";
+import type { ExtendedError } from "./namespace";
+import type { Socket } from "./socket";
 import type { Server, RemoteSocket } from "./index";
 import type {
   EventParams,
@@ -34,7 +36,8 @@ export class ParentNamespace<
   SocketData = any,
 > extends Namespace<ListenEvents, EmitEvents, ServerSideEvents, SocketData> {
   private static count: number = 0;
-  private readonly children: Set<
+  /** @private */
+  readonly children: Set<
     Namespace<ListenEvents, EmitEvents, ServerSideEvents, SocketData>
   > = new Set();
 
@@ -49,6 +52,19 @@ export class ParentNamespace<
    */
   _initAdapter(): void {
     this.adapter = new ParentBroadcastAdapter(this);
+  }
+
+  public use(
+    fn: (
+      socket: Socket<ListenEvents, EmitEvents, ServerSideEvents, SocketData>,
+      next: (err?: ExtendedError) => void,
+    ) => void,
+  ): this {
+    super.use(fn);
+    for (const child of this.children) {
+      child.use(fn);
+    }
+    return this;
   }
 
   public emit<Ev extends EventNamesWithoutAck<EmitEvents>>(
@@ -67,26 +83,15 @@ export class ParentNamespace<
   ): Namespace<ListenEvents, EmitEvents, ServerSideEvents, SocketData> {
     debug("creating child namespace %s", name);
     const namespace = new Namespace(this.server, name);
-    this["_fns"].forEach((fn) => namespace.use(fn));
-    this.listeners("connect").forEach((listener) =>
-      namespace.on("connect", listener),
-    );
-    this.listeners("connection").forEach((listener) =>
-      namespace.on("connection", listener),
-    );
-    this.children.add(namespace);
+    this._adoptChild(namespace);
+    this.server._attachSharedRegexParents(namespace, name, this);
 
     if (this.server._opts.cleanupEmptyChildNamespaces) {
       const remove = namespace._remove;
 
       namespace._remove = (socket) => {
         remove.call(namespace, socket);
-        if (namespace.sockets.size === 0) {
-          debug("closing child namespace %s", name);
-          namespace.adapter.close();
-          this.server._nsps.delete(namespace.name);
-          this.children.delete(namespace);
-        }
+        this.server._maybeCleanupChildNamespace(namespace);
       };
     }
 
@@ -96,6 +101,31 @@ export class ParentNamespace<
     this.server.sockets.emitReserved("new_namespace", namespace);
 
     return namespace;
+  }
+
+  /**
+   * Links an existing concrete namespace to this parent and inherits the
+   * middleware and connection listeners registered on the parent.
+   *
+   * @private
+   */
+  _adoptChild(
+    namespace: Namespace<
+      ListenEvents,
+      EmitEvents,
+      ServerSideEvents,
+      SocketData
+    >,
+  ): void {
+    this.children.add(namespace);
+    namespace._parentNamespaces.add(this);
+    this["_fns"].forEach((fn) => namespace.use(fn));
+    this.listeners("connect").forEach((listener) =>
+      namespace.on("connect", listener),
+    );
+    this.listeners("connection").forEach((listener) =>
+      namespace.on("connection", listener),
+    );
   }
 
   fetchSockets(): Promise<RemoteSocket<EmitEvents, SocketData>[]> {

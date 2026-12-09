@@ -276,7 +276,7 @@ export class Server<
    */
   private parentNamespacesFromRegExp: Map<
     RegExp,
-    ParentNamespace<ListenEvents, EmitEvents, ServerSideEvents, SocketData>
+    Set<ParentNamespace<ListenEvents, EmitEvents, ServerSideEvents, SocketData>>
   > = new Map();
 
   private _adapter?: AdapterConstructor;
@@ -410,6 +410,74 @@ export class Server<
     };
 
     run();
+  }
+
+  /**
+   * Attaches a newly created concrete namespace to every regex parent which
+   * matches its name, including repeated registrations of the same pattern.
+   *
+   * @private
+   */
+  _attachSharedRegexParents(
+    namespace: Namespace<
+      ListenEvents,
+      EmitEvents,
+      ServerSideEvents,
+      SocketData
+    >,
+    name: string,
+    creator: ParentNamespace<
+      ListenEvents,
+      EmitEvents,
+      ServerSideEvents,
+      SocketData
+    >,
+  ): void {
+    for (const [regex, parentNamespaces] of this.parentNamespacesFromRegExp) {
+      if (!regex.test(name)) {
+        continue;
+      }
+      for (const parentNamespace of parentNamespaces) {
+        if (
+          parentNamespace === creator ||
+          namespace._parentNamespaces.has(parentNamespace)
+        ) {
+          continue;
+        }
+        parentNamespace._adoptChild(namespace);
+      }
+    }
+  }
+
+  /**
+   * Removes a concrete dynamic namespace once no connected or handshaking
+   * socket remains and detaches it from every parent namespace.
+   *
+   * @private
+   */
+  _maybeCleanupChildNamespace(
+    namespace: Namespace<
+      ListenEvents,
+      EmitEvents,
+      ServerSideEvents,
+      SocketData
+    >,
+  ): void {
+    if (
+      !this.opts.cleanupEmptyChildNamespaces ||
+      !namespace._isEmpty() ||
+      this._nsps.get(namespace.name) !== namespace
+    ) {
+      return;
+    }
+
+    debug("closing child namespace %s", namespace.name);
+    namespace.adapter.close();
+    this._nsps.delete(namespace.name);
+    for (const parentNamespace of namespace._parentNamespaces) {
+      parentNamespace.children.delete(namespace);
+    }
+    namespace._parentNamespaces.clear();
   }
 
   /**
@@ -793,11 +861,27 @@ export class Server<
       if (typeof name === "function") {
         this.parentNsps.set(name, parentNsp);
       } else {
+        const regex = name as RegExp;
         this.parentNsps.set(
-          (nsp, conn, next) => next(null, (name as RegExp).test(nsp)),
+          (nsp, conn, next) => next(null, regex.test(nsp)),
           parentNsp,
         );
-        this.parentNamespacesFromRegExp.set(name, parentNsp);
+        let regexParentNamespaces = this.parentNamespacesFromRegExp.get(regex);
+        if (!regexParentNamespaces) {
+          regexParentNamespaces = new Set();
+          this.parentNamespacesFromRegExp.set(regex, regexParentNamespaces);
+        }
+        regexParentNamespaces.add(parentNsp);
+
+        for (const namespace of this._nsps.values()) {
+          if (
+            namespace._parentNamespaces.size > 0 &&
+            regex.test(namespace.name) &&
+            !parentNsp.children.has(namespace)
+          ) {
+            parentNsp._adoptChild(namespace);
+          }
+        }
       }
       if (fn) {
         // @ts-ignore
@@ -810,10 +894,11 @@ export class Server<
 
     let nsp = this._nsps.get(name);
     if (!nsp) {
-      for (const [regex, parentNamespace] of this.parentNamespacesFromRegExp) {
+      for (const [regex, parentNamespaces] of this.parentNamespacesFromRegExp) {
         if (regex.test(name as string)) {
           debug("attaching namespace %s to parent namespace %s", name, regex);
-          return parentNamespace.createChild(name as string);
+          const parentNamespace = parentNamespaces.values().next().value;
+          return parentNamespace!.createChild(name as string);
         }
       }
 

@@ -9,6 +9,65 @@ import {
   assert,
 } from "./support/util";
 
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3000,
+  intervalMs = 10,
+): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error("waitForCondition timed out");
+    }
+    await delay(intervalMs);
+  }
+}
+
+function connectClientSocket(client: any): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      client.close();
+      reject(new Error("client connect timeout"));
+    }, 5000);
+    client.once("connect", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    client.once("connect_error", (error: Error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+function waitForClientConnectError(
+  client: any,
+  expectedMessage: string,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      client.close();
+      reject(new Error("connect_error timeout"));
+    }, 5000);
+    client.once("connect_error", (error: Error) => {
+      clearTimeout(timer);
+      try {
+        expect(error.message).to.be(expectedMessage);
+        resolve();
+      } catch (assertionError) {
+        reject(assertionError);
+      }
+    });
+    client.once("connect", () => {
+      clearTimeout(timer);
+      reject(new Error("client connected unexpectedly"));
+    });
+  });
+}
+
 describe("namespaces", () => {
   it("should be accessible through .sockets", () => {
     const io = new Server();
@@ -781,6 +840,176 @@ describe("namespaces", () => {
       expect(() => {
         io.of(/^\/dynamic-\d+$/y);
       }).to.throwError(/stateful regular expressions are not supported/);
+    });
+
+    it("should apply a parent middleware added after a child was created to old and new connections", async () => {
+      const io = new Server(0, { cleanupEmptyChildNamespaces: true });
+      const pattern = /^\/doc\/(old|new)$/;
+      const parentNamespace = io.of(pattern);
+
+      const oldClient = createClient(io, "/doc/old", {
+        auth: { token: "legacy" },
+      });
+      await connectClientSocket(oldClient);
+
+      parentNamespace.use((socket, next) => {
+        if (socket.handshake.auth?.token === "good") {
+          next();
+        } else {
+          next(new Error("AUTH_DENIED"));
+        }
+      });
+
+      const oldBadClient = createClient(io, "/doc/old", {
+        auth: { token: "bad" },
+        reconnection: false,
+      });
+      const newBadClient = createClient(io, "/doc/new", {
+        auth: { token: "bad" },
+        reconnection: false,
+      });
+      await Promise.all([
+        waitForClientConnectError(oldBadClient, "AUTH_DENIED"),
+        waitForClientConnectError(newBadClient, "AUTH_DENIED"),
+      ]);
+
+      const oldGoodClient = createClient(io, "/doc/old", {
+        auth: { token: "good" },
+        reconnection: false,
+      });
+      const newGoodClient = createClient(io, "/doc/new", {
+        auth: { token: "good" },
+        reconnection: false,
+      });
+      await Promise.all([
+        connectClientSocket(oldGoodClient),
+        connectClientSocket(newGoodClient),
+      ]);
+
+      expect(io._nsps.get("/doc/old")!.sockets.size).to.be(2);
+      expect(io._nsps.get("/doc/new")!.sockets.size).to.be(1);
+
+      oldClient.close();
+      oldBadClient.close();
+      newBadClient.close();
+      oldGoodClient.close();
+      newGoodClient.close();
+      await io.close();
+    });
+
+    it("should keep one child instance for duplicate regex parents and broadcast from both", async () => {
+      const io = new Server(0, { cleanupEmptyChildNamespaces: true });
+      const pattern = /^\/doc-duplicate-\d+$/;
+      const parentA = io.of(pattern);
+      const parentB = io.of(pattern);
+      const client = createClient(io, "/doc-duplicate-1", {
+        reconnection: false,
+      });
+
+      await connectClientSocket(client);
+      const childNamespace = io._nsps.get("/doc-duplicate-1");
+      expect(childNamespace).to.be.ok();
+      expect(parentA.children.has(childNamespace!)).to.be(true);
+      expect(parentB.children.has(childNamespace!)).to.be(true);
+      expect(childNamespace!._parentNamespaces.has(parentA)).to.be(true);
+      expect(childNamespace!._parentNamespaces.has(parentB)).to.be(true);
+
+      let messagesFromA = 0;
+      let messagesFromB = 0;
+      client.on("goal-parent-a", () => {
+        messagesFromA++;
+      });
+      client.on("goal-parent-b", () => {
+        messagesFromB++;
+      });
+
+      parentA.emit("goal-parent-a");
+      parentB.emit("goal-parent-b");
+      await waitForCondition(() => messagesFromA === 1 && messagesFromB === 1);
+
+      client.close();
+      await waitForCondition(() => !io._nsps.has("/doc-duplicate-1"));
+      expect(parentA.children.size).to.be(0);
+      expect(parentB.children.size).to.be(0);
+      await io.close();
+    });
+
+    it("should not clean up a child while a handshake is still pending", async () => {
+      const io = new Server(0, {
+        cleanupEmptyChildNamespaces: true,
+        connectTimeout: 30000,
+      });
+      const parentNamespace = io.of(/^\/race-\d+$/);
+      let releaseGate: () => void = () => {};
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let markHandshakeStarted: () => void = () => {};
+      const handshakeStarted = new Promise<void>((resolve) => {
+        markHandshakeStarted = resolve;
+      });
+      let gateArmed = false;
+
+      parentNamespace.use(async (socket, next) => {
+        if (gateArmed && socket.nsp.name === "/race-1") {
+          gateArmed = false;
+          markHandshakeStarted();
+          await gatePromise;
+        }
+        next();
+      });
+
+      const leaver = createClient(io, "/race-1", { reconnection: false });
+      await connectClientSocket(leaver);
+      const namespaceAtStart = io._nsps.get("/race-1");
+      expect(namespaceAtStart).to.be.ok();
+
+      gateArmed = true;
+      const pendingClient = createClient(io, "/race-1", {
+        reconnection: false,
+      });
+      const pendingConnected = connectClientSocket(pendingClient);
+      await handshakeStarted;
+
+      leaver.close();
+      await delay(120);
+      expect(io._nsps.get("/race-1")).to.be(namespaceAtStart);
+
+      releaseGate();
+      await pendingConnected;
+      expect(io._nsps.get("/race-1")).to.be(namespaceAtStart);
+
+      let raceMessages = 0;
+      pendingClient.on("race-news", () => {
+        raceMessages++;
+      });
+      parentNamespace.emit("race-news");
+      await waitForCondition(() => raceMessages === 1);
+
+      pendingClient.close();
+      await waitForCondition(() => !io._nsps.has("/race-1"));
+      await io.close();
+    });
+
+    it("should return the empty child namespace count to baseline after two re-entry rounds", async () => {
+      const io = new Server(0, { cleanupEmptyChildNamespaces: true });
+      io.of(/^\/reentry-\d+$/);
+      const baselineNamespaceCount = io._nsps.size;
+
+      for (const index of [1, 2]) {
+        const namespaceName = `/reentry-${index}`;
+        const client = createClient(io, namespaceName, {
+          reconnection: false,
+        });
+        await connectClientSocket(client);
+        expect(io._nsps.size).to.be(baselineNamespaceCount + 1);
+
+        client.close();
+        await waitForCondition(() => !io._nsps.has(namespaceName));
+        expect(io._nsps.size).to.be(baselineNamespaceCount);
+      }
+
+      await io.close();
     });
   });
 });
